@@ -1,0 +1,147 @@
+name: Build APK Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cek file aplikasi
+        run: |
+          for f in index.html icon-512.png; do
+            [ -f "$f" ] || { echo "::error::File $f belum ada di halaman utama repo"; exit 1; }
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Siapkan proyek Capacitor
+        run: |
+          mkdir -p app/www
+          cp index.html icon-512.png app/www/
+          cat > app/www/native.js <<'JS'
+          // Penyesuaian khusus APK: simpan file dan input suara
+          (function () {
+            const C = window.Capacitor;
+            if (!C || !C.isNativePlatform()) return;
+            const { Filesystem, Share, SpeechRecognition } = C.Plugins;
+
+            const klikAsli = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              if (!this.download || !this.href.startsWith('blob:')) return klikAsli.call(this);
+              const nama = this.download;
+              fetch(this.href).then(r => r.blob()).then(b => new Promise((ok, gagal) => {
+                const f = new FileReader();
+                f.onload = () => ok(f.result.split(',')[1]);
+                f.onerror = gagal;
+                f.readAsDataURL(b);
+              })).then(data => Filesystem.writeFile({ path: nama, data, directory: 'CACHE' }))
+                .then(h => Share.share({ title: nama, files: [h.uri] }))
+                .catch(e => { if (!/cancel/i.test(e.message)) alert('Gagal menyimpan file: ' + e.message); });
+            };
+
+            window.catatSuara = async function () {
+              const info = document.getElementById('suaraInfo');
+              const gerak = a => {
+                document.getElementById('micBtn').classList.toggle('dengar', a);
+                document.getElementById('gelombang').classList.toggle('aktif', a);
+              };
+              try {
+                const izin = await SpeechRecognition.requestPermissions();
+                if (izin.speechRecognition !== 'granted') { info.textContent = 'Izin mikrofon ditolak.'; return; }
+                gerak(true); info.textContent = 'Mendengarkan…';
+                const h = await SpeechRecognition.start({ language: 'id-ID', maxResults: 1, popup: false, partialResults: false });
+                if (h.matches && h.matches[0]) isiDariSuara(h.matches[0]);
+                else info.textContent = 'Suara tidak tertangkap. Coba lagi.';
+              } catch (e) {
+                info.textContent = 'Suara tidak tertangkap. Coba lagi.';
+              } finally { gerak(false); }
+            };
+          })();
+          JS
+          sed -i 's#</body>#<script src="native.js"></script>\n</body>#' app/www/index.html
+          grep -q 'native.js' app/www/index.html
+          cd app
+          npm init -y
+          npm install @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6 @capacitor/filesystem@^6 @capacitor/share@^6 @capacitor/local-notifications@^6 @capacitor-community/speech-recognition@^6
+          npx cap init DSaku com.dsaku.app --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Izin, ikon, dan nomor versi
+        working-directory: app/android/app
+        run: |
+          sed -i 's#<application#<queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>\n    <application#' src/main/AndroidManifest.xml
+          sed -i "s/versionCode 1$/versionCode ${GITHUB_RUN_NUMBER}/; s/versionName \"1.0\"/versionName \"1.0.${GITHUB_RUN_NUMBER}\"/" build.gradle
+          command -v convert >/dev/null || { sudo apt-get update && sudo apt-get install -y imagemagick; }
+          rm -rf src/main/res/mipmap-anydpi-v26
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            for n in ic_launcher ic_launcher_round ic_launcher_foreground; do
+              convert ../../www/icon-512.png -resize ${d#*:}x${d#*:} src/main/res/mipmap-${d%:*}/$n.png
+            done
+          done
+
+      - name: Layar pembuka DSaku
+        working-directory: app/android/app
+        run: |
+          for f in src/main/res/drawable*/splash.png; do
+            ukuran=$(identify -format '%wx%h' "$f")
+            convert -size "$ukuran" xc:'#101a2e' \( ../../www/icon-512.png -resize 160x160 \) -gravity center -composite "$f"
+          done
+
+      - name: Build release
+        working-directory: app/android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Siapkan kunci tanda tangan
+        env:
+          PRIVAT: ${{ github.event.repository.private }}
+        run: |
+          # kunci dipakai ulang supaya APK baru bisa menimpa yang lama
+          if [ -f dsaku.jks ] && [ -f dsaku.pass ]; then exit 0; fi
+          openssl rand -hex 16 > dsaku.pass
+          keytool -genkeypair -keystore dsaku.jks -storetype PKCS12 -alias dsaku \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DSaku" \
+            -storepass:file dsaku.pass
+          if [ "$PRIVAT" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f dsaku.jks dsaku.pass
+            git commit -m "Simpan kunci tanda tangan DSaku"
+            git push
+          else
+            echo "::warning::Repo publik: kunci tidak disimpan. APK berikutnya tidak bisa menimpa yang ini. Jadikan repo Private supaya kunci disimpan."
+          fi
+
+      - name: Tanda tangani APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 4 app/android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks dsaku.jks --ks-key-alias dsaku \
+            --ks-pass file:dsaku.pass \
+            --out DSaku-1.0.${GITHUB_RUN_NUMBER}.apk aligned.apk
+          "$BT/apksigner" verify DSaku-1.0.${GITHUB_RUN_NUMBER}.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DSaku-apk
+          path: DSaku-*.apk
+
+      - name: Buat GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v1.0.${GITHUB_RUN_NUMBER}" DSaku-*.apk --title "DSaku 1.0.${GITHUB_RUN_NUMBER}" --notes "APK release DSaku" --target "$(git rev-parse HEAD)"
