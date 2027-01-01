@@ -1770,7 +1770,7 @@ async function jadwalNotifHP(){
   const L=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.LocalNotifications; if(!L) return;
   try{
     if((await L.requestPermissions()).display!=='granted') return;
-    const lama=(await L.getPending()).notifications; if(lama.length) await L.cancel({notifications:lama.map(x=>({id:x.id}))});
+    const lama=(await L.getPending()).notifications.filter(x=>x.id<1000); if(lama.length) await L.cancel({notifications:lama.map(x=>({id:x.id}))});
     const antre=[], kini=new Date();
     db.notes.filter(n=>n.date).forEach(n=>{
       let jml=0;
@@ -1788,11 +1788,19 @@ async function jadwalNotifHP(){
     if(antre.length) await L.schedule({notifications:antre.slice(0,60).map((x,i)=>({id:i+1,title:x.judul,body:x.isi,schedule:{at:x.t,allowWhileIdle:true}}))});
   }catch(e){ console.warn(e); }
 }
+async function kirimNotifHP(isi){
+  const L=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.LocalNotifications; if(!L) return;
+  try{
+    if((await L.requestPermissions()).display!=='granted') return;
+    await L.schedule({notifications:[{id:1000+Math.floor(Math.random()*100000),title:'DSaku: jatuh tempo hari ini',body:isi,schedule:{at:new Date(Date.now()+5000),allowWhileIdle:true}}]});
+  }catch(e){ console.warn(e); }
+}
 function cekTempo(){
   const k=todayStr(), list=db.notes.filter(n=>jatuhPada(n,k) && n.diberitahu!==k);
   if(!list.length) return;
   const isi=list.map(n=>(n.title||n.body)+(n.amount&&!db.sembunyi?' • '+rp(n.amount):'')).join('\n');
   list.forEach(n=>n.diberitahu=k); save();
+  kirimNotifHP(isi);
   const el=document.getElementById('tempo'); el.querySelector('div').textContent='⏰ Jatuh tempo hari ini\n'+isi; el.hidden=false;
   if(window.Notification && Notification.permission==='granted' && navigator.serviceWorker){
     navigator.serviceWorker.getRegistration().then(r=>r&&r.showNotification('DSaku: jatuh tempo hari ini',{body:isi,icon:'icon-192.png'}));
